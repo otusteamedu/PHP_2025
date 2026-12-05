@@ -1,0 +1,89 @@
+diff --git a/app/Services/Wazzup/Factory/WazzupContactFactory.php b/app/Services/Wazzup/Factory/WazzupContactFactory.php
+new file mode 100644
+--- /dev/null
++++ b/app/Services/Wazzup/Factory/WazzupContactFactory.php
+@@ -0,0 +1,84 @@
++<?php
++
++namespace App\Services\Wazzup\Factory;
++
++use App\Entity\Contact;
++use App\Entity\ContactPhone;
++use App\Helpers\PhoneHelper;
++use App\Services\Wazzup\Dto\ChatDto;
++use App\Services\Wazzup\Dto\IncomingMessageDto;
++
++/**
++ * Фабрика CRM-контактов из данных Wazzup: создаёт запись контакта
++ * с именем и (опционально) главным телефоном. Привязку чатов к созданному
++ * контакту выполняет WazzupChatBindingFactory.
++ */
++class WazzupContactFactory
++{
++    /**
++     * Контакт с заданным именем; непустой телефон сохраняется главным.
++     */
++    public function create(string $name, string $phone = ''): Contact
++    {
++        $contact = Contact::create(['name' => $name]);
++        if ($phone !== '') {
++            $this->attachPhone($contact, $phone);
++        }
++
++        return $contact;
++    }
++
++    /**
++     * Контакт для незнакомого входящего диалога: имя из payload
++     * (name → username → «Wazzup <chatId>»), телефон из payload.
++     */
++    public function createForInboundMessage(IncomingMessageDto $message): Contact
++    {
++        $name = trim($message->contactName());
++        if ($name === '') {
++            $name = trim($message->contactUsername());
++        }
++        if ($name === '') {
++            $name = 'Wazzup ' . $message->chatId();
++        }
++
++        return $this->create($name, PhoneHelper::normalize($message->contactPhone()));
++    }
++
++    /**
++     * Контакт, когда поиск по чатам ничего не дал. Имя: явное,
++     * иначе «Wazzup <первый известный chatId>», иначе «Wazzup <timestamp>».
++     *
++     * @param ChatDto[] $chats Чаты, по которым искали (для фолбэка имени)
++     */
++    public function createForChats(string $name, string $phone, array $chats): Contact
++    {
++        $name = trim($name);
++        if ($name === '') {
++            $name = 'Wazzup ' . ($this->firstKnownChatId($chats) ?: time());
++        }
++
++        return $this->create($name, $phone);
++    }
++
++    /** @param ChatDto[] $chats */
++    private function firstKnownChatId(array $chats): string
++    {
++        foreach ($chats as $chat) {
++            if (!$chat->isEmpty()) {
++                return $chat->chatId();
++            }
++        }
++
++        return '';
++    }
++
++    private function attachPhone(Contact $contact, string $normalizedPhone): void
++    {
++        ContactPhone::create([
++            'contact_id' => $contact->id,
++            'phone' => $normalizedPhone,
++            'is_main' => 1,
++        ]);
++    }
++}
