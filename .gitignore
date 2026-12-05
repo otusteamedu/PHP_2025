@@ -54,6 +54,7 @@ composer.phar
 
 # Базы данных
 *.sql
+!transport-gateway/schema.sql
 *.sqlite
 *.dump
 /database/*.sqlite
