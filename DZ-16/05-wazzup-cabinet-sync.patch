@@ -1,0 +1,245 @@
+diff --git a/app/Services/Wazzup/WazzupCabinetSync.php b/app/Services/Wazzup/WazzupCabinetSync.php
+new file mode 100644
+--- /dev/null
++++ b/app/Services/Wazzup/WazzupCabinetSync.php
+@@ -0,0 +1,240 @@
++<?php
++
++namespace App\Services\Wazzup;
++
++use App\Entity\Contact;
++use App\Entity\Deal\Deal;
++use App\Entity\Reference\ReferenceDealStatuses;
++use App\Entity\Reference\ReferenceLeadStatuses;
++use App\Entity\User;
++use App\Entity\Wazzup\WazzupMessage;
++use App\Helpers\PhoneHelper;
++use App\Services\Wazzup\Dto\ChatDto;
++use App\Services\Wazzup\Enums\ChatType;
++use App\Services\Wazzup\Enums\EntityType;
++use App\Services\Wazzup\Repository\WazzupChatRepository;
++use App\Services\Wazzup\Service\WazzupChatService;
++
++/**
++ * Выгрузка CRM-данных в личный кабинет Wazzup.
++ *
++ * Единственный класс интеграции, который пишет в кабинет: пользователи
++ * (/users), контакт-карты с их чатами (/contacts), карточки сделок и лидов
++ * (/deals). Нужно не нам — наш резолв работает по локальным таблицам, —
++ * а родному интерфейсу Wazzup: чтобы диалоги попадали в окно ответственного.
++ *
++ * Чтение из кабинета тоже здесь: contactData контакта для поиска
++ * мессенджерных чатов перед отправкой.
++ */
++class WazzupCabinetSync
++{
++    private WazzupClient $client;
++    private WazzupChatRepository $chats;
++    private WazzupChatService $chatChecks;
++
++    public function __construct(
++        WazzupClient $client,
++        WazzupChatRepository $chats,
++        WazzupChatService $chatChecks
++    ) {
++        $this->client = $client;
++        $this->chats = $chats;
++        $this->chatChecks = $chatChecks;
++    }
++
++    /**
++     * Заводит пользователя CRM в кабинете Wazzup (POST /users).
++     * Если телефон уже занят другим пользователем Wazzup — повторяет
++     * запрос без телефона.
++     */
++    public function ensureUser(User $user): void
++    {
++        $payload = [
++            'id' => (string) $user->id,
++            'name' => optional($user->employer)->full_name ?: $user->name,
++        ];
++        $phone = PhoneHelper::normalize((string) optional($user->employer)->phone);
++        if ($phone !== '') {
++            $payload['phone'] = $phone;
++        }
++
++        try {
++            $this->client->request('POST', '/users', [$payload]);
++            if ($user->employer && empty($user->employer->wazzup_user_id)) {
++                $user->employer->update(['wazzup_user_id' => (string) $user->id]);
++            }
++        } catch (\RuntimeException $e) {
++            if (stripos($e->getMessage(), 'DUPLICATE_PHONE_NUMBER') === false
++                && stripos($e->getMessage(), 'already exists') === false
++            ) {
++                throw $e;
++            }
++            unset($payload['phone']);
++            $this->client->request('POST', '/users', [$payload]);
++        }
++    }
++
++    /**
++     * Id ответственного в кабинете Wazzup: пользователь должен существовать
++     * в Wazzup (ensureUser), возвращаем его CRM-id как строку.
++     * Ни ответственного на сущности, ни переданного пользователя — исключение:
++     * молча приписывать сущность произвольному юзеру нельзя.
++     */
++    public function wazzupResponsibleId($entity, ?User $fallback): string
++    {
++        $entity->loadMissing(['responsibleUser.user.employer']);
++        $user = optional($entity->responsibleUser)->user ?: $fallback;
++        if (!$user) {
++            throw new \RuntimeException('Не найден ответственный для синхронизации с Wazzup');
++        }
++        $this->ensureUser($user);
++
++        return (string) $user->id;
++    }
++
++    /**
++     * Выгружает контакт в кабинет (POST /contacts): собирает все известные
++     * чаты — привязки, телефоны, недавние мессенджерные диалоги —
++     * дедуплицирует и отбрасывает запрещённые.
++     */
++    public function pushContact(Contact $contact, string $responsibleUserId): void
++    {
++        $contactData = [];
++        $seen = [];
++        foreach ($this->collectContactChats($contact) as $chat) {
++            if ($chat->isEmpty() || !$this->chatChecks->isAllowedChatId($chat->chatType(), $chat->chatId(), $contact)) {
++                continue;
++            }
++            $key = $chat->key();
++            if (isset($seen[$key])) {
++                continue;
++            }
++            $seen[$key] = true;
++            $contactData[] = $chat->toContactData();
++        }
++        if ($contactData === []) {
++            return;
++        }
++
++        $this->client->request('POST', '/contacts', [[
++            'id' => (string) $contact->id,
++            'name' => $contact->name ?: ('Контакт #' . $contact->id),
++            'responsibleUserId' => $responsibleUserId,
++            'contactData' => $contactData,
++            'uri' => '',
++        ]]);
++        if (empty($contact->wazzup_contact_id)) {
++            $contact->update(['wazzup_contact_id' => (string) $contact->id]);
++        }
++    }
++
++    /**
++     * Карточка сделки/лида в кабинете Wazzup (POST /deals): имя,
++     * ответственный, привязанный контакт и признак закрытости.
++     */
++    public function ensureDealCard($entityType, $entity, Contact $contact, string $responsibleUserId): void
++    {
++        $isDeal = $entityType === EntityType::DEAL;
++        $id = $isDeal ? (string) $entity->id : 'lead-' . $entity->id;
++        $name = $isDeal
++            ? ($entity->title ?: ('Сделка #' . $entity->id))
++            : ($entity->title ?: ('Лид #' . $entity->id));
++        $closed = $isDeal
++            ? in_array((int) $entity->status_id, ReferenceDealStatuses::CLOSED_DEAL_STATUSES, true)
++            : !in_array((int) $entity->status_id, ReferenceLeadStatuses::ACTIVE_IDS, true);
++
++        $this->client->request('POST', '/deals', [[
++            'id' => $id,
++            'responsibleUserId' => $responsibleUserId,
++            'name' => mb_substr($name, 0, 200),
++            'uri' => '',
++            'contacts' => [(string) $contact->id],
++            'closed' => $closed,
++        ]]);
++    }
++
++    /**
++     * Полная выгрузка сделки в кабинет: контакт + карточка.
++     * Ошибки API не бросаются — только лог (вызывается из джобы синхронизации).
++     */
++    public function pushDealCard(Deal $deal): void
++    {
++        $deal->loadMissing(['contact.contactPhones', 'responsibleUser.user.employer']);
++        if (!$deal->contact) {
++            return;
++        }
++        // На сделке указан сотрудник (Employer), а Wazzup нужен аккаунт человека.
++        $user = optional($deal->responsibleUser)->user;
++        if (!$user) {
++            return;
++        }
++        try {
++            $responsibleId = $this->wazzupResponsibleId($deal, $user);
++            $this->pushContact($deal->contact, $responsibleId);
++            $this->ensureDealCard(EntityType::DEAL, $deal, $deal->contact, $responsibleId);
++        } catch (\Throwable $e) {
++            WazzupLog::warning('wazzup push deal: ' . $e->getMessage());
++        }
++    }
++
++    /**
++     * Синхронизация карточки после изменения сделки/лида (из DealObserver).
++     */
++    public function syncCard($entityType, $entity, User $user): void
++    {
++        $contact = $entity->contact;
++        if (!$contact) {
++            return;
++        }
++
++        $responsibleId = $this->wazzupResponsibleId($entity, $user);
++        $this->pushContact($contact, $responsibleId);
++        $this->ensureDealCard($entityType, $entity, $contact, $responsibleId);
++    }
++
++    /**
++     * contactData контакта из кабинета; пустой массив при сбое API.
++     *
++     * @return array<int, array>
++     */
++    public function getRemoteContactData(Contact $contact): array
++    {
++        try {
++            $remote = $this->client->request('GET', '/contacts/' . $contact->id);
++
++            return (array) ($remote['contactData'] ?? []);
++        } catch (\RuntimeException $e) {
++            return [];
++        }
++    }
++
++    /**
++     * Чаты контакта для выгрузки из локальных данных: явные привязки +
++     * телефоны (как WhatsApp) + недавние мессенджерные диалоги.
++     *
++     * @return ChatDto[]
++     */
++    private function collectContactChats(Contact $contact): array
++    {
++        $chats = $this->chats->boundChatDtos($contact);
++        foreach ($contact->contactPhones as $phone) {
++            $chats[] = ChatDto::make(ChatType::WHATSAPP, PhoneHelper::normalize((string) $phone->phone));
++        }
++        $mainPhone = PhoneHelper::normalize((string) $contact->main_phone_number);
++        foreach (WazzupMessage::where('contact_id', $contact->id)
++            ->whereIn('chat_type', [ChatType::TELEGRAM, ChatType::MAX])
++            ->orderByDesc('id')
++            ->limit(20)
++            ->get(['chat_type', 'wazzup_chat_id']) as $row
++        ) {
++            $chatId = (string) $row->wazzup_chat_id;
++            $type = ChatType::fromTransport((string) $row->chat_type);
++            if ($chatId === '' || $this->chatChecks->contactOwnsPhone($contact, $chatId)) {
++                continue;
++            }
++            $chats[] = ChatDto::make($type, $chatId, '', '', $mainPhone);
++        }
++
++        return $chats;
++    }
++}
