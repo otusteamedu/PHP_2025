@@ -1,0 +1,94 @@
+diff --git a/app/Services/Wazzup/Repository/WazzupContactRepository.php b/app/Services/Wazzup/Repository/WazzupContactRepository.php
+new file mode 100644
+--- /dev/null
++++ b/app/Services/Wazzup/Repository/WazzupContactRepository.php
+@@ -0,0 +1,89 @@
++<?php
++
++namespace App\Services\Wazzup\Repository;
++
++use App\Entity\Contact;
++use App\Entity\Deal\Deal;
++use App\Helpers\PhoneHelper;
++use App\Services\Wazzup\Enums\ChatType;
++use Illuminate\Database\Eloquent\Builder;
++
++/**
++ * Чтения «кто клиент этого диалога»: контакт по чату из наших таблиц
++ * и по телефонному следу. Создание контактов — в WazzupContactFactory,
++ * привязки чатов — в WazzupChatBindingFactory.
++ */
++class WazzupContactRepository
++{
++    private WazzupChatRepository $chats;
++
++    public function __construct(WazzupChatRepository $chats)
++    {
++        $this->chats = $chats;
++    }
++
++    /**
++     * Кто клиент этого диалога (или null). Опрашиваем источники по убыванию
++     * доверия:
++     *  1) привязка чата к контакту (wazzup_chat_contact) — самый надёжный ответ;
++     *  2) авторы последних сообщений чата (wazzup_message) — владелец де-факто,
++     *     действует даже если привязку сняли;
++     *  3) только когда chatId — это номер телефона (WhatsApp): сделка, куда
++     *     записан этот chatId, затем контакт с таким же номером (сравниваем
++     *     последние 10 цифр, чтобы не зависеть от формата записи).
++     *
++     * Шаг 3 — способ узнать старого клиента и не создать дубликат: входящему
++     * из любого мессенджера подставляем номер отправителя и ищем им.
++     */
++    public function findContactByChat(string $chatId, string $chatType): ?Contact
++    {
++        $type = ChatType::fromTransport($chatType);
++
++        return $this->contactByBinding($chatId, $type)
++            ?? $this->contactByMessageHistory($chatId, $type)
++            ?? ($type === ChatType::WHATSAPP ? $this->contactByPhoneNumber($chatId) : null);
++    }
++
++    /** Контакт из явной привязки чата. */
++    private function contactByBinding(string $chatId, string $chatType): ?Contact
++    {
++        $link = $this->chats->forChat($chatType, $chatId)
++            ->orderByDesc('id')
++            ->first();
++
++        return $link ? Contact::find($link->contact_id) : null;
++    }
++
++    /** Контакт последнего сообщения чата, у которого известен контакт. */
++    private function contactByMessageHistory(string $chatId, string $chatType): ?Contact
++    {
++        $msg = $this->chats->chatMessages($chatType, $chatId)
++            ->whereNotNull('contact_id')
++            ->orderByDesc('id')
++            ->first();
++
++        return $msg ? Contact::find($msg->contact_id) : null;
++    }
++
++    /**
++     * Контакт по телефонному следу номера: сначала сделка с записанным
++     * wazzup_chat_id, затем контакт, среди чьих телефонов есть номер с этими
++     * же последними 10 цифрами (безотносительно формата записи).
++     */
++    private function contactByPhoneNumber(string $phone): ?Contact
++    {
++        $deal = Deal::where('wazzup_chat_id', $phone)->first();
++        if ($deal && $deal->contact_id) {
++            return Contact::find($deal->contact_id);
++        }
++
++        $last10 = PhoneHelper::last10($phone);
++        if ($last10 === '') {
++            return null;
++        }
++
++        return Contact::whereHas('contactPhones', static function (Builder $query) use ($last10) {
++            $query->where('phone', 'like', '%' . $last10);
++        })->first();
++    }
++}

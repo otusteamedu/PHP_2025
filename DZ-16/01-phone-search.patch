@@ -1,0 +1,108 @@
+diff --git a/app/Helpers/PhoneHelper.php b/app/Helpers/PhoneHelper.php
+--- a/app/Helpers/PhoneHelper.php
++++ b/app/Helpers/PhoneHelper.php
+@@ -40,6 +40,13 @@ class PhoneHelper
+         return '7' . $digits;
+     }
+ 
++    public static function lookupPattern(string $phone): ?string
++    {
++        $last10 = self::last10($phone);
++
++        return $last10 === '' ? null : implode('[^0-9]*', str_split($last10)) . '[^0-9]*$';
++    }
++
+     /**
+      * Похожа ли строка на российский мобильный номер:
+      * ровно 11 цифр и первая — 7 или 8.
+diff --git a/app/Services/RoistatService.php b/app/Services/RoistatService.php
+--- a/app/Services/RoistatService.php
++++ b/app/Services/RoistatService.php
+@@ -653,7 +653,7 @@ class RoistatService
+         $title = $request->input('title', 'Запрос из Roistat');
+         $text = $request->input('text');
+         $name = $request->input('name', 'Имя не указано');
+-        $phone = $request->input('phone');
++        $phone = PhoneHelper::normalize((string) $request->input('phone'));
+         $email = $request->input('email');
+         $visitId =  $request->input('visit');
+         $data =  json_decode(stripslashes($request->input('data')), true);
+@@ -784,19 +784,14 @@ class RoistatService
+         return $response;
+     }
+ 
+-    /**
+-     * @param $phone
+-     * @param $email
+-     *
+-     * @return Contact|Builder|Model|null|object
+-     */
+-    public function findContact($phone, $email)
++    public function findContact(?string $phone, ?string $email): ?Contact
+     {
+         $contact = null;
+-        if (!empty($phone)) {
+-            $contact = Contact::whereHas('contactPhones', static function ($query) use ($phone) {
++        $pattern = PhoneHelper::lookupPattern((string) $phone);
++        if ($pattern !== null) {
++            $contact = Contact::whereHas('contactPhones', static function ($query) use ($pattern) {
+                 /* @var Builder $query */
+-                $query->where('phone', $phone);
++                $query->where('phone', 'REGEXP', $pattern);
+             })->first();
+         }
+ 
+diff --git a/app/Services/SiteFormService.php b/app/Services/SiteFormService.php
+--- a/app/Services/SiteFormService.php
++++ b/app/Services/SiteFormService.php
+@@ -115,7 +115,8 @@ class SiteFormService
+         $requestLog->info('legacyCode', ['unique' => $requestUnique, 'request' => $data]);
+ 
+         $name = $data['name'] ?? null;
+-        $phone = $data['phone'] ?? null;
++        $rawPhone = (string) ($data['phone'] ?? '');
++        $phone = PhoneHelper::normalize($rawPhone);
+         $email = $data['email'] ?? null;
+         $message = $data['message'] ?? null;
+         $roistat = $this->requestParams['roistat'] ?? '';
+@@ -168,7 +169,7 @@ class SiteFormService
+ 
+         $pattern = "/^((8|\+7)[\- ]?)?(\(?\d{3}\)?[\- ]?)?[\d\- ]{7,10}$/";
+ 
+-        if (!preg_match($pattern, $phone)) {
++        if (!preg_match($pattern, $rawPhone) || $phone === '') {
+             $requestLog->info('Лид не создан, некорректный номер телефона', ['unique' => $requestUnique]);
+             return [$this->requestParams, $office, $log];
+         }
+@@ -557,26 +558,14 @@ class SiteFormService
+         return $contact;
+     }
+ 
+-    /**
+-     * @param        $phone
+-     * @param        $email
+-     * @param $requestUnique
+-     * @param $requestLog
+-     * @param string $siteName
+-     *
+-     * @return Contact|null
+-     */
+-    private function findContact($phone, $email, $requestUnique, Logger $requestLog, $siteName = ''): ?Contact
++    private function findContact(string $phone, ?string $email, string $requestUnique, Logger $requestLog, string $siteName = ''): ?Contact
+     {
+         $contact = null;
+-        if ($phone !== '') {
+-            preg_match_all('!\d+!', $phone, $matches);
+-            if (!empty($matches) && !empty($matches[0])) {
+-                $phone = implode('', $matches[0]);
+-            }
+-            $contacts = Contact::whereHas('contactPhones', static function ($query) use ($phone) {
++        $pattern = PhoneHelper::lookupPattern($phone);
++        if ($pattern !== null) {
++            $contacts = Contact::whereHas('contactPhones', static function ($query) use ($pattern) {
+                 /* @var Builder $query */
+-                $query->where('phone', $phone);
++                $query->where('phone', 'REGEXP', $pattern);
+             })->orderBy('id')->get();
+             $contact = $this->contactService->findActiveContact($contacts);
+ 
