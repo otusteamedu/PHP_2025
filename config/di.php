@@ -9,8 +9,12 @@ use App\Cuisine\FastFoodFactoryInterface;
 use App\Cuisine\HalalFastFoodFactory;
 use App\Cuisine\KosherFastFoodFactory;
 use App\Cuisine\VeganFastFoodFactory;
+use App\Dish\ToppingDecoratorFactory;
+use App\Dish\ToppingDecoratorFactoryInterface;
 use App\Notification\ClientNotifier;
 use App\Notification\KitchenDisplay;
+use App\Order\OrderFactory;
+use App\Order\OrderFactoryInterface;
 use Psr\Container\ContainerInterface;
 use App\Menu\Burger\CheeseburgerStrategy;
 use App\Menu\Burger\FarmBurgerStrategy;
@@ -45,6 +49,14 @@ return [
     // Клиентский код получает прокси и не знает, что внутри настоящий повар.
     CookerInterface::class => autowire(CookerProxy::class)
         ->constructorParameter('cooker', get(Cooker::class)),
+
+    // Повар не создаёт декораторы сам, а получает фабрику.
+    ToppingDecoratorFactoryInterface::class => autowire(ToppingDecoratorFactory::class),
+
+    // Фабрика заказов знает меню и сразу подписывает наблюдателей.
+    OrderFactoryInterface::class => autowire(OrderFactory::class)
+        ->constructorParameter('menu', get('menu'))
+        ->constructorParameter('observers', get('observers')),
 
     'observers' => [
         get(ClientNotifier::class),
